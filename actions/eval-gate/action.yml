@@ -1,5 +1,5 @@
 name: "Confident PR Eval Gate"
-description: "Runs the Confident gates configured for this repository (metric evals over a pinned dataset, and/or a frozen adversarial attack suite), submits the outputs to Confident, which scores them and posts the PR check-runs. Set up your app's runtime (Python + dependencies) in earlier steps; this action runs the pinned runner against it."
+description: "Runs the Confident gates configured for this repository (metric evals over a pinned dataset, and/or a frozen adversarial attack suite), submits the outputs to Confident, which scores them and posts the PR check-runs. For a repository connected without the GitHub App, the step instead waits for the verdict and fails when the gate fails. Set up your app's runtime (Python + dependencies) in earlier steps; this action runs the pinned runner against it."
 
 inputs:
   base_url:

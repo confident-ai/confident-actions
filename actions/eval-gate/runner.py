@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +16,8 @@ API_KEY = os.environ.get("CONFIDENT_API_KEY", "")
 ALIAS = os.environ.get("DATASET_ALIAS") or ""
 VERSION = os.environ.get("DATASET_VERSION") or "latest"
 PROVIDER = os.environ.get("CONFIDENT_PROVIDER") or "GITHUB"
+POLL_INTERVAL_SECONDS = 20
+DEFAULT_MAX_WAIT_MINUTES = 30
 
 
 DISCONNECTED_MESSAGE = (
@@ -28,6 +31,13 @@ DISCONNECTED_MESSAGE = (
 class RefType(str, Enum):
     PULL_REQUEST = "PULL_REQUEST"
     BRANCH = "BRANCH"
+
+
+class Conclusion(str, Enum):
+    PENDING = "PENDING"
+    SUCCESS = "SUCCESS"
+    FAILURE = "FAILURE"
+    NEUTRAL = "NEUTRAL"
 
 
 def is_disconnected(error: Exception) -> bool:
@@ -101,6 +111,99 @@ def pull_goldens(alias: str, version: str) -> List[Dict[str, object]]:
     return body.get("goldens", [])
 
 
+def response_data(body: Dict[str, object]) -> Dict[str, object]:
+    data = body.get("data", body)
+    return data if isinstance(data, dict) else {}
+
+
+def fetch_run(run_id: str) -> Dict[str, object]:
+    url = BASE + "/v1/eval-gate/runs/" + urllib.parse.quote(run_id, safe="")
+    req = urllib.request.Request(url, headers=headers(), method="GET")
+    with urllib.request.urlopen(req, timeout=120) as r:
+        body = json.loads(r.read().decode())
+    return body if isinstance(body, dict) else {}
+
+
+def max_wait_minutes() -> float:
+    raw = (os.environ.get("CONFIDENT_GATE_MAX_WAIT_MINUTES") or "").strip()
+    try:
+        return float(raw) if raw else DEFAULT_MAX_WAIT_MINUTES
+    except ValueError:
+        return DEFAULT_MAX_WAIT_MINUTES
+
+
+def report_conclusion(conclusion: str, link: object) -> bool:
+    details = " Details: " + str(link) if link else ""
+    if conclusion == Conclusion.FAILURE.value:
+        print("eval-gate: the gate failed." + details, file=sys.stderr)
+        return False
+    if conclusion == Conclusion.SUCCESS.value:
+        print("eval-gate: the gate passed." + details)
+    else:
+        print(
+            "eval-gate: the gate concluded " + conclusion.lower()
+            + ", which doesn't fail this run." + details
+        )
+    return True
+
+
+def await_conclusion(resp: Dict[str, object]) -> bool:
+    """When Confident can't post the PR check itself (a repository connected
+    without the GitHub App), it asks the runner to wait for the verdict, and
+    this step then passes or fails the way that check would have."""
+    data = response_data(resp)
+    if data.get("awaitConclusion") is not True:
+        return True
+    run_id = data.get("evalGateRunId")
+    if not run_id:
+        print(
+            "eval-gate: Confident asked to wait for the verdict but sent no run id",
+            file=sys.stderr,
+        )
+        return False
+    wait_minutes = max_wait_minutes()
+    deadline = time.monotonic() + wait_minutes * 60
+    print("eval-gate: waiting for Confident to score this run", flush=True)
+    while True:
+        try:
+            body = fetch_run(str(run_id))
+        except urllib.error.HTTPError as e:
+            if is_disconnected(e):
+                print(DISCONNECTED_MESSAGE)
+                return True
+            if e.code < 500:
+                print(
+                    "eval-gate: could not read the verdict (HTTP " + str(e.code) + ")",
+                    file=sys.stderr,
+                )
+                return False
+            body = {}
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            print(
+                "eval-gate: verdict unreachable (" + str(e) + "); retrying",
+                file=sys.stderr,
+            )
+            body = {}
+        run = response_data(body)
+        if run.get("superseded") is True:
+            print(
+                "eval-gate: a newer commit superseded this run, so it won't get "
+                "a verdict; not failing it"
+            )
+            return True
+        conclusion = run.get("conclusion")
+        if conclusion and conclusion != Conclusion.PENDING.value:
+            return report_conclusion(str(conclusion), body.get("link"))
+        if time.monotonic() >= deadline:
+            print(
+                "eval-gate: no verdict within " + "%g" % wait_minutes
+                + " minutes; failing so an unscored change can't pass the gate",
+                file=sys.stderr,
+            )
+            return False
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+
 def report_gate_crash(kind: Optional[str], error: str) -> None:
     print("eval-gate: app failure: " + str(error), file=sys.stderr)
     payload: Dict[str, object] = {
@@ -154,7 +257,7 @@ def run_metrics_gate(run, gate: Dict[str, object]) -> bool:
         print("eval-gate: failed to submit metrics results: " + str(e), file=sys.stderr)
         return False
     print(json.dumps(resp))
-    return True
+    return await_conclusion(resp)
 
 
 def record_risk_run_id(resp: Dict[str, object]) -> None:
@@ -205,7 +308,7 @@ def run_risk_gate(run, gate: Dict[str, object]) -> bool:
         return False
     print(json.dumps(resp))
     record_risk_run_id(resp)
-    return True
+    return await_conclusion(resp)
 
 
 def legacy_report_crash(error: str) -> None:
