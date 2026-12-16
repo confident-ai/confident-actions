@@ -63,6 +63,9 @@ def git_context() -> Dict[str, object]:
         "headSha": os.environ.get("HEAD_SHA") or "",
         "baseBranch": os.environ.get("BASE_BRANCH") or "",
     }
+    head_branch = os.environ.get("HEAD_BRANCH") or ""
+    if head_branch:
+        context["headBranch"] = head_branch
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
     if PROVIDER == "GITHUB" and run_id.isdigit() and attempt.isdigit():

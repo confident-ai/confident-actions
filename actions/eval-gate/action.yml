@@ -36,6 +36,7 @@ runs:
         REPO_ID: ${{ github.repository_id }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        HEAD_BRANCH: ${{ github.head_ref }}
         BASE_BRANCH: ${{ github.base_ref || github.ref_name }}
     # Advisory code scan on risk-gate regressions; needs CONFIDENT_SCAN_API_KEY in
     # the env and always exits 0.
