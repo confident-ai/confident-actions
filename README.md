@@ -56,6 +56,13 @@ submits the outputs, and Confident scores them and posts the check-runs. Confide
 setup flow (Integrations → PR Eval Gate) opens a setup PR that adds the
 `confident_eval.py` callback and the CI workflow that uses this action.
 
+A repository connected with `deepeval link-ci --dataset` instead of the GitHub App has no
+app to post check-runs, so Confident asks the action to wait: the step polls for the
+verdict and fails when the gate fails, which makes the workflow job itself the check. A
+neutral verdict (for example, no baseline on the default branch yet) doesn't fail it. If
+no verdict arrives within `CONFIDENT_GATE_MAX_WAIT_MINUTES` (default `30`, read from the
+step's or job's `env:`), the step fails rather than let an unscored change through.
+
 ### Code scan (optional)
 
 When the risk gate regresses and the action's step `env:` carries a `CONFIDENT_SCAN_API_KEY`
