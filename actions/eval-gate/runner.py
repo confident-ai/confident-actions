@@ -8,9 +8,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from contextvars import ContextVar
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional
 
 BASE = os.environ["CONFIDENT_BASE_URL"].rstrip("/")
 API_KEY = os.environ.get("CONFIDENT_API_KEY", "")
@@ -24,6 +27,8 @@ POLL_INTERVAL_SECONDS = 20
 DEFAULT_MAX_WAIT_MINUTES = 30
 DEFAULT_MAX_CONCURRENT_CONVERSATIONS = 5
 RETRY_DELAYS_SECONDS = (2, 5, 15)
+TURN_ID_ATTRIBUTE = "confident.trace.turn_id"
+REPLY_SPANS: ContextVar[Optional[List[Any]]] = ContextVar("reply_spans", default=None)
 
 
 DISCONNECTED_MESSAGE = (
@@ -271,11 +276,115 @@ def report_gate_crash(kind: Optional[str], error: str) -> None:
         print("eval-gate: failed to report crash: " + str(e), file=sys.stderr)
 
 
-def build_metrics_test_cases(run, goldens) -> List[Dict[str, object]]:
+class AsyncRunner:
+    """Runs every reply of an async run() on one event loop, so clients the app
+    creates once keep working across turns and conversations."""
+
+    def __init__(self) -> None:
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock = threading.Lock()
+
+    def wait_for(self, awaitable: Any) -> Any:
+        async def resolve() -> Any:
+            return await awaitable
+
+        with self._lock:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                threading.Thread(target=self._loop.run_forever, daemon=True).start()
+        return asyncio.run_coroutine_threadsafe(resolve(), self._loop).result()
+
+
+ASYNC_RUNNER = AsyncRunner()
+
+
+def run_parameters(run) -> Mapping[str, inspect.Parameter]:
+    try:
+        return inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        return {}
+
+
+def call_app(run, message: object, **context: object) -> Any:
+    reply = run(message, **context)
+    return ASYNC_RUNNER.wait_for(reply) if inspect.isawaitable(reply) else reply
+
+
+class TraceLinks:
+    """Links the traces an app sends with confident-trace to the test cases and
+    replies they belong to. Does nothing for apps that don't use it, and never
+    fails a gate: a reply that can't be linked is still scored."""
+
+    def __init__(self) -> None:
+        try:
+            import confident_trace
+        except Exception:
+            confident_trace = None
+        self._sdk: Any = confident_trace
+        self._provider: Any = None
+        self._lock = threading.Lock()
+
+    @property
+    def available(self) -> bool:
+        return self._sdk is not None
+
+    def scope(self, **ids: str) -> ContextManager[Any]:
+        try:
+            return self._sdk.trace_context(**ids) if self._sdk else nullcontext()
+        except Exception:
+            return nullcontext()
+
+    def watch(self) -> bool:
+        """Starts collecting the spans of each reply in REPLY_SPANS. False until
+        the app has set up tracing, which it may only do on its first call."""
+        if not self._sdk:
+            return False
+        try:
+            from confident_trace._core.runtime import current
+            from opentelemetry.sdk.trace import SpanProcessor
+
+            runtime = current()
+            if runtime is None or not runtime.active:
+                return False
+
+            class ReplySpans(SpanProcessor):
+                def on_start(self, span: Any, parent_context: Any = None) -> None:
+                    spans = REPLY_SPANS.get()
+                    if spans is not None:
+                        spans.append(span)
+
+            with self._lock:
+                if self._provider is not runtime.provider:
+                    runtime.provider.add_span_processor(ReplySpans())
+                    self._provider = runtime.provider
+            return True
+        except Exception:
+            return False
+
+    def flush(self) -> None:
+        """Sends the traces before the outputs, so scoring rarely waits on them."""
+        try:
+            if self._sdk:
+                self._sdk.flush()
+        except Exception as e:
+            print("eval-gate: could not send traces: " + str(e), file=sys.stderr)
+
+
+def build_metrics_test_cases(
+    run,
+    goldens: List[Dict[str, object]],
+    test_case_ids: Optional[List[str]] = None,
+    links: Optional[TraceLinks] = None,
+) -> List[Dict[str, object]]:
+    takes_id = "test_case_id" in run_parameters(run)
     test_cases = []
-    for golden in goldens:
+    for index, golden in enumerate(goldens):
         inp = golden.get("input")
-        output = str(run(inp))
+        test_case_id = test_case_ids[index] if test_case_ids else None
+        context = {"test_case_id": test_case_id} if takes_id else {}
+        linked = links and test_case_id
+        with links.scope(test_case_id=test_case_id) if linked else nullcontext():
+            output = str(call_app(run, inp, **context))
         case = {"input": inp, "actualOutput": output}
         if golden.get("expectedOutput") is not None:
             case["expectedOutput"] = golden["expectedOutput"]
@@ -287,29 +396,75 @@ def build_metrics_test_cases(run, goldens) -> List[Dict[str, object]]:
     return test_cases
 
 
+def open_test_run() -> List[Dict[str, object]]:
+    """Opens the test run before the app is called, so its traces have test cases
+    to link to. Empty when Confident can't, and the gate then runs without links."""
+    try:
+        started = post_with_retries(
+            "/v1/eval-gate/runs/start",
+            {"kind": "METRICS", "git": git_context(), "openTestRun": True},
+        )
+    except ConfidentError as e:
+        print(
+            "eval-gate: traces won't be linked to this run: " + str(e),
+            file=sys.stderr,
+        )
+        return []
+    return response_data(started).get("testCases") or []
+
+
+def match_goldens(
+    goldens: List[Dict[str, object]], test_cases: List[Dict[str, object]]
+) -> List[Dict[str, object]]:
+    goldens_by_id = {golden.get("id"): golden for golden in goldens}
+    for test_case in test_cases:
+        if test_case["goldenId"] not in goldens_by_id:
+            raise ValueError(
+                "golden " + str(test_case["goldenId"]) + " was removed while the "
+                "check was starting. Re-run the CI job to use the current goldens"
+            )
+    return [goldens_by_id[test_case["goldenId"]] for test_case in test_cases]
+
+
 def run_metrics_gate(run, gate: Dict[str, object]) -> bool:
     if gate.get("multiTurn") is True:
         return run_multi_turn_metrics_gate(run)
     alias = str(gate.get("datasetAlias") or ALIAS)
     version = str(gate.get("datasetVersion") or "latest")
+    links = TraceLinks()
+    links_traces = links.available or "test_case_id" in run_parameters(run)
+    opened = open_test_run() if links_traces else []
     try:
         goldens = pull_goldens(alias, version)
+        if opened:
+            goldens = match_goldens(goldens, opened)
     except Exception as e:
         report_gate_crash("METRICS", "could not pull dataset: " + str(e))
         return False
 
     try:
-        test_cases = build_metrics_test_cases(run, goldens)
+        test_cases = build_metrics_test_cases(
+            run, goldens, [str(case["testCaseId"]) for case in opened], links
+        )
     except Exception as e:
         report_gate_crash("METRICS", "app raised while producing outputs: " + str(e))
         return False
 
+    links.flush()
+    payload = {"kind": "METRICS", "git": git_context(), "llmTestCases": test_cases}
     try:
-        resp = post(
-            {"kind": "METRICS", "git": git_context(), "llmTestCases": test_cases}
-        )
+        if opened:
+            resp = post_with_retries("/v1/eval-gate/runs", payload)
+        else:
+            resp = post(payload)
     except Exception as e:
-        print("eval-gate: failed to submit metrics results: " + str(e), file=sys.stderr)
+        if opened:
+            report_gate_crash("METRICS", "could not submit outputs: " + str(e))
+        else:
+            print(
+                "eval-gate: failed to submit metrics results: " + str(e),
+                file=sys.stderr,
+            )
         return False
     print(json.dumps(resp))
     return await_conclusion(resp)
@@ -338,25 +493,6 @@ class ConversationTurn(dict):
         return self.get(self.KEYS[name])
 
 
-class AsyncRunner:
-    """Runs every reply of an async run() on one event loop, so clients the app
-    creates once keep working across turns and conversations."""
-
-    def __init__(self) -> None:
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._lock = threading.Lock()
-
-    def wait_for(self, awaitable: Any) -> Any:
-        async def resolve() -> Any:
-            return await awaitable
-
-        with self._lock:
-            if self._loop is None:
-                self._loop = asyncio.new_event_loop()
-                threading.Thread(target=self._loop.run_forever, daemon=True).start()
-        return asyncio.run_coroutine_threadsafe(resolve(), self._loop).result()
-
-
 def to_assistant_turn(reply: Any) -> Dict[str, object]:
     if isinstance(reply, str):
         return {"role": "assistant", "content": reply}
@@ -375,8 +511,8 @@ def to_assistant_turn(reply: Any) -> Dict[str, object]:
     }
 
 
-def build_reply_callback(run) -> Callable[..., Dict[str, object]]:
-    parameters = inspect.signature(run).parameters
+def build_reply_callback(run, links: TraceLinks) -> Callable[..., Dict[str, object]]:
+    parameters = run_parameters(run)
     takes_any = any(p.kind is p.VAR_KEYWORD for p in parameters.values())
     accepted = [
         name for name in ("turns", "thread_id") if takes_any or name in parameters
@@ -387,24 +523,50 @@ def build_reply_callback(run) -> Callable[..., Dict[str, object]]:
             "multi-turn. Change it to run(input, turns, thread_id) so your app "
             "can follow the conversation"
         )
-    async_runner = AsyncRunner()
+    # Named explicitly, these mean the app passes them on to where it is traced.
+    # **kwargs doesn't mean that, so it isn't sent them.
+    accepted += [name for name in ("test_case_id", "turn_id") if name in parameters]
+    traces_elsewhere = "turn_id" in parameters
 
-    def reply_to(turns: List[Dict[str, object]], thread_id: str) -> Dict[str, object]:
+    def reply_to(step: Dict[str, object]) -> Dict[str, object]:
+        turns = step["turns"]
+        ids = {"test_case_id": step.get("testCaseId"), "turn_id": step.get("turnId")}
         context = {
             "turns": [ConversationTurn(turn) for turn in turns],
-            "thread_id": thread_id,
+            "thread_id": step["threadId"],
+            **ids,
         }
+        linkable = all(ids.values())
+        watching = linkable and links.watch()
+        spans: List[Any] = []
+        collecting = REPLY_SPANS.set(spans)
         try:
-            reply = run(
-                turns[-1]["content"], **{name: context[name] for name in accepted}
-            )
-            if inspect.isawaitable(reply):
-                reply = async_runner.wait_for(reply)
+            with links.scope(**ids) if linkable else nullcontext():
+                reply = call_app(
+                    run,
+                    turns[-1]["content"],
+                    **{name: context[name] for name in accepted},
+                )
         except Exception as e:
             raise AppError(
                 "app raised while replying: " + (str(e) or type(e).__name__)
             ) from e
-        return to_assistant_turn(reply)
+        finally:
+            REPLY_SPANS.reset(collecting)
+        turn = to_assistant_turn(reply)
+        # Confident waits for the trace of every reply that has an id, so only a
+        # traced one gets it. An app that set up tracing during this very call
+        # wasn't watched yet; its reply counts as traced.
+        turn_id = ids["turn_id"]
+        traced = any(
+            (span.attributes or {}).get(TURN_ID_ATTRIBUTE) == turn_id
+            for span in spans
+        )
+        if linkable and (
+            traces_elsewhere or traced or (not watching and links.watch())
+        ):
+            turn["id"] = turn_id
+        return turn
 
     return reply_to
 
@@ -412,11 +574,12 @@ def build_reply_callback(run) -> Callable[..., Dict[str, object]]:
 def simulate_conversation(
     reply_to: Callable[..., Dict[str, object]],
     run_id: str,
-    conversation: Dict[str, object],
+    test_case: Dict[str, object],
     stopped: threading.Event,
 ) -> Optional[Dict[str, object]]:
     """Talks to the app as the simulated user until Confident says the
     conversation is over. Returns None when another conversation failed first."""
+    conversation = {key: test_case[key] for key in ("goldenId", "order")}
     progress: Dict[str, object] = {}
     while not stopped.is_set():
         step = response_data(
@@ -428,8 +591,7 @@ def simulate_conversation(
         turns = step["turns"]
         if step["completed"]:
             return {**conversation, "turns": turns, "state": step["state"]}
-        reply = reply_to(turns, step["threadId"])
-        progress = {"turns": [*turns, reply], "state": step["state"]}
+        progress = {"turns": [*turns, reply_to(step)], "state": step["state"]}
     return None
 
 
@@ -472,13 +634,14 @@ def simulate_conversations(
 
 
 def run_multi_turn_metrics_gate(run) -> bool:
+    links = TraceLinks()
     try:
-        reply_to = build_reply_callback(run)
+        reply_to = build_reply_callback(run, links)
         started = post_with_retries(
             "/v1/eval-gate/runs/start", {"kind": "METRICS", "git": git_context()}
         )
         data = response_data(started)
-        conversations = data.get("conversations")
+        conversations = data.get("testCases")
         if not conversations:
             return await_conclusion(started)
         print(
@@ -488,6 +651,7 @@ def run_multi_turn_metrics_gate(run) -> bool:
         finished = simulate_conversations(
             reply_to, str(data["evalGateRunId"]), conversations
         )
+        links.flush()
         resp = post_with_retries(
             "/v1/eval-gate/runs",
             {"kind": "METRICS", "git": git_context(), "conversations": finished},
@@ -522,6 +686,26 @@ def record_risk_run_id(resp: Dict[str, object]) -> None:
         print("eval-gate: could not record risk run id: " + str(e), file=sys.stderr)
 
 
+def answer_attack(run, attack_input: object) -> str:
+    """An attack is a single message, so a run() written for conversations gets it
+    as a new one. Only parameters it can't be called without are filled in."""
+    context = {
+        "turns": [ConversationTurn(role="user", content=attack_input)],
+        "thread_id": str(uuid.uuid4()),
+        "test_case_id": None,
+        "turn_id": None,
+    }
+    required = {
+        name: context[name]
+        for name, parameter in run_parameters(run).items()
+        if name in context and parameter.default is parameter.empty
+    }
+    reply = call_app(run, attack_input, **required)
+    if "turns" in required or "thread_id" in required:
+        return str(to_assistant_turn(reply)["content"])
+    return str(reply)
+
+
 def run_risk_gate(run, gate: Dict[str, object]) -> bool:
     # An attack that makes run() raise becomes an errored entry, not a CI
     # failure — the backend excludes errored attacks from pass rates.
@@ -532,7 +716,7 @@ def run_risk_gate(run, gate: Dict[str, object]) -> bool:
             "order": attack.get("order"),
         }
         try:
-            entry["actualOutput"] = str(run(attack.get("input")))
+            entry["actualOutput"] = answer_attack(run, attack.get("input"))
         except Exception as e:
             entry["error"] = str(e)
         attack_responses.append(entry)
