@@ -63,6 +63,33 @@ neutral verdict (for example, no baseline on the default branch yet) doesn't fai
 no verdict arrives within `CONFIDENT_GATE_MAX_WAIT_MINUTES` (default `30`, read from the
 step's or job's `env:`), the step fails rather than let an unscored change through.
 
+### Multi-turn datasets
+
+When the repository's dataset is multi-turn, the action simulates a conversation for every
+golden. Confident plays the user, with your project's simulation model, and your `run()`
+replies as your app:
+
+```python
+def run(input, turns, thread_id):
+    return my_app.chat(message=input, session_id=thread_id)
+```
+
+- `input` is the simulated user's latest message.
+- `turns` is the conversation so far, including that message. Each turn has a `role` and
+  `content`.
+- `thread_id` identifies the conversation, for apps that keep their own history.
+
+Declare at least one of `turns` and `thread_id`, or your app can't follow the conversation.
+Return the reply as a string, or as a deepeval `Turn(role="assistant", ...)` to also send
+`tools_called` and `retrieval_context`. This is deepeval's `model_callback`, so you can reuse
+one, and `run()` may be `async`. Your app needs a Python-callable `run()`; deepeval itself is
+optional.
+
+Up to 5 conversations run at once. Set `CONFIDENT_GATE_MAX_CONCURRENT_CONVERSATIONS` in the
+step's or job's `env:` to change that, or to `1` if your app can't take parallel calls. If
+`run()` raises, the whole check fails. The conversations update live in the test run on
+Confident AI while CI simulates them.
+
 ### Code scan (optional)
 
 When the risk gate regresses and the action's step `env:` carries a `CONFIDENT_SCAN_API_KEY`

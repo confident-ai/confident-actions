@@ -1,12 +1,16 @@
+import asyncio
+import inspect
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 BASE = os.environ["CONFIDENT_BASE_URL"].rstrip("/")
 API_KEY = os.environ.get("CONFIDENT_API_KEY", "")
@@ -18,6 +22,8 @@ VERSION = os.environ.get("DATASET_VERSION") or "latest"
 PROVIDER = os.environ.get("CONFIDENT_PROVIDER") or "GITHUB"
 POLL_INTERVAL_SECONDS = 20
 DEFAULT_MAX_WAIT_MINUTES = 30
+DEFAULT_MAX_CONCURRENT_CONVERSATIONS = 5
+RETRY_DELAYS_SECONDS = (2, 5, 15)
 
 
 DISCONNECTED_MESSAGE = (
@@ -83,6 +89,50 @@ def post(payload: Dict[str, object]) -> Dict[str, object]:
     )
     with urllib.request.urlopen(req, timeout=120) as r:
         return json.loads(r.read().decode())
+
+
+def error_message(error: urllib.error.HTTPError) -> str:
+    try:
+        message = json.loads(error.read().decode()).get("error")
+    except Exception:
+        message = None
+    return str(message) if message else "HTTP " + str(error.code)
+
+
+class ConfidentError(Exception):
+    def __init__(self, message: str, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
+
+def post_with_retries(path: str, payload: Dict[str, object]) -> Dict[str, object]:
+    """Posts to an endpoint that is safe to call twice, riding out rate limits
+    and outages so one blip doesn't throw away a long simulation."""
+    for delay in (*RETRY_DELAYS_SECONDS, None):
+        req = urllib.request.Request(
+            BASE + path,
+            data=json.dumps(payload).encode(),
+            headers=headers(),
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            failure = ConfidentError(error_message(e), e.code)
+            if e.code != 429 and e.code < 500:
+                raise failure
+        except (OSError, ValueError) as e:
+            failure = ConfidentError(str(e))
+        if delay is None:
+            raise failure
+        print(
+            "eval-gate: " + path + " failed (" + str(failure) + "); retrying in "
+            + str(delay) + "s",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def fetch_gate_config() -> Dict[str, object]:
@@ -238,6 +288,8 @@ def build_metrics_test_cases(run, goldens) -> List[Dict[str, object]]:
 
 
 def run_metrics_gate(run, gate: Dict[str, object]) -> bool:
+    if gate.get("multiTurn") is True:
+        return run_multi_turn_metrics_gate(run)
     alias = str(gate.get("datasetAlias") or ALIAS)
     version = str(gate.get("datasetVersion") or "latest")
     try:
@@ -258,6 +310,196 @@ def run_metrics_gate(run, gate: Dict[str, object]) -> bool:
         )
     except Exception as e:
         print("eval-gate: failed to submit metrics results: " + str(e), file=sys.stderr)
+        return False
+    print(json.dumps(resp))
+    return await_conclusion(resp)
+
+
+class AppError(Exception):
+    """run() raised, or returned something that isn't a reply."""
+
+
+class ConversationTurn(dict):
+    """One turn as run() receives it. Reads like a deepeval Turn
+    (`turn.role`, `turn.content`) without the runner depending on deepeval, and
+    is a plain dict too, so it can be sent on as a chat message."""
+
+    KEYS = {
+        "role": "role",
+        "content": "content",
+        "metadata": "metadata",
+        "retrieval_context": "retrievalContext",
+        "tools_called": "toolsCalled",
+    }
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self.KEYS:
+            raise AttributeError(name)
+        return self.get(self.KEYS[name])
+
+
+class AsyncRunner:
+    """Runs every reply of an async run() on one event loop, so clients the app
+    creates once keep working across turns and conversations."""
+
+    def __init__(self) -> None:
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock = threading.Lock()
+
+    def wait_for(self, awaitable: Any) -> Any:
+        async def resolve() -> Any:
+            return await awaitable
+
+        with self._lock:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                threading.Thread(target=self._loop.run_forever, daemon=True).start()
+        return asyncio.run_coroutine_threadsafe(resolve(), self._loop).result()
+
+
+def to_assistant_turn(reply: Any) -> Dict[str, object]:
+    if isinstance(reply, str):
+        return {"role": "assistant", "content": reply}
+    if not hasattr(reply, "model_dump") or not hasattr(reply, "content"):
+        raise AppError(
+            "run() must return your app's reply as a string or a deepeval Turn, "
+            "not " + type(reply).__name__
+        )
+    if getattr(reply, "role", None) != "assistant":
+        raise AppError('run() must return a Turn with role="assistant"')
+    dumped = reply.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return {
+        key: dumped[name] if name in dumped else dumped[key]
+        for name, key in ConversationTurn.KEYS.items()
+        if name in dumped or key in dumped
+    }
+
+
+def build_reply_callback(run) -> Callable[..., Dict[str, object]]:
+    parameters = inspect.signature(run).parameters
+    takes_any = any(p.kind is p.VAR_KEYWORD for p in parameters.values())
+    accepted = [
+        name for name in ("turns", "thread_id") if takes_any or name in parameters
+    ]
+    if not accepted:
+        raise AppError(
+            "run() only takes an input, but this repository's dataset is "
+            "multi-turn. Change it to run(input, turns, thread_id) so your app "
+            "can follow the conversation"
+        )
+    async_runner = AsyncRunner()
+
+    def reply_to(turns: List[Dict[str, object]], thread_id: str) -> Dict[str, object]:
+        context = {
+            "turns": [ConversationTurn(turn) for turn in turns],
+            "thread_id": thread_id,
+        }
+        try:
+            reply = run(
+                turns[-1]["content"], **{name: context[name] for name in accepted}
+            )
+            if inspect.isawaitable(reply):
+                reply = async_runner.wait_for(reply)
+        except Exception as e:
+            raise AppError(
+                "app raised while replying: " + (str(e) or type(e).__name__)
+            ) from e
+        return to_assistant_turn(reply)
+
+    return reply_to
+
+
+def simulate_conversation(
+    reply_to: Callable[..., Dict[str, object]],
+    run_id: str,
+    conversation: Dict[str, object],
+    stopped: threading.Event,
+) -> Optional[Dict[str, object]]:
+    """Talks to the app as the simulated user until Confident says the
+    conversation is over. Returns None when another conversation failed first."""
+    progress: Dict[str, object] = {}
+    while not stopped.is_set():
+        step = response_data(
+            post_with_retries(
+                "/v1/eval-gate/simulate",
+                {"evalGateRunId": run_id, **conversation, **progress},
+            )
+        )
+        turns = step["turns"]
+        if step["completed"]:
+            return {**conversation, "turns": turns, "state": step["state"]}
+        reply = reply_to(turns, step["threadId"])
+        progress = {"turns": [*turns, reply], "state": step["state"]}
+    return None
+
+
+def max_concurrent_conversations() -> int:
+    raw = (os.environ.get("CONFIDENT_GATE_MAX_CONCURRENT_CONVERSATIONS") or "").strip()
+    try:
+        return max(1, int(raw)) if raw else DEFAULT_MAX_CONCURRENT_CONVERSATIONS
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_CONVERSATIONS
+
+
+def simulate_conversations(
+    reply_to: Callable[..., Dict[str, object]],
+    run_id: str,
+    conversations: List[Dict[str, object]],
+) -> List[Dict[str, object]]:
+    stopped = threading.Event()
+    finished = []
+    with ThreadPoolExecutor(max_workers=max_concurrent_conversations()) as pool:
+        futures = {
+            pool.submit(
+                simulate_conversation, reply_to, run_id, conversation, stopped
+            ): conversation
+            for conversation in conversations
+        }
+        try:
+            for future in as_completed(futures):
+                finished.append(future.result())
+                print(
+                    "eval-gate: simulated " + str(len(finished)) + " of "
+                    + str(len(conversations)) + " conversations",
+                    flush=True,
+                )
+        except AppError as e:
+            golden_id = str(futures[future].get("goldenId"))
+            raise AppError(str(e) + " (golden " + golden_id + ")") from e
+        finally:
+            stopped.set()
+    return finished
+
+
+def run_multi_turn_metrics_gate(run) -> bool:
+    try:
+        reply_to = build_reply_callback(run)
+        started = post_with_retries(
+            "/v1/eval-gate/runs/start", {"kind": "METRICS", "git": git_context()}
+        )
+        data = response_data(started)
+        conversations = data.get("conversations")
+        if not conversations:
+            return await_conclusion(started)
+        print(
+            "eval-gate: simulating " + str(len(conversations)) + " conversations",
+            flush=True,
+        )
+        finished = simulate_conversations(
+            reply_to, str(data["evalGateRunId"]), conversations
+        )
+        resp = post_with_retries(
+            "/v1/eval-gate/runs",
+            {"kind": "METRICS", "git": git_context(), "conversations": finished},
+        )
+    except ConfidentError as e:
+        if e.status == 409:
+            print("eval-gate: " + str(e) + " Not failing this run.")
+            return True
+        report_gate_crash("METRICS", "could not simulate conversations: " + str(e))
+        return False
+    except Exception as e:
+        report_gate_crash("METRICS", str(e) or type(e).__name__)
         return False
     print(json.dumps(resp))
     return await_conclusion(resp)
