@@ -10,10 +10,19 @@ import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from enum import Enum
-from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional
+from typing import (
+    Any,
+    Callable,
+    ContextManager,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+)
 
 BASE = os.environ["CONFIDENT_BASE_URL"].rstrip("/")
 API_KEY = os.environ.get("CONFIDENT_API_KEY", "")
@@ -27,6 +36,7 @@ POLL_INTERVAL_SECONDS = 20
 DEFAULT_MAX_WAIT_MINUTES = 30
 DEFAULT_MAX_CONCURRENT_CONVERSATIONS = 5
 RETRY_DELAYS_SECONDS = (2, 5, 15)
+TEST_CASE_ID_ATTRIBUTE = "confident.trace.test_case_id"
 TURN_ID_ATTRIBUTE = "confident.trace.turn_id"
 REPLY_SPANS: ContextVar[Optional[List[Any]]] = ContextVar("reply_spans", default=None)
 
@@ -361,6 +371,18 @@ class TraceLinks:
         except Exception:
             return False
 
+    @contextmanager
+    def linked(self, ids: Dict[str, str]) -> Iterator["TraceLink"]:
+        """Puts the ids on the traces started inside, and tells afterwards
+        whether there were any."""
+        link = TraceLink(self, ids, self.watch())
+        collecting = REPLY_SPANS.set(link.spans)
+        try:
+            with self.scope(**ids):
+                yield link
+        finally:
+            REPLY_SPANS.reset(collecting)
+
     def flush(self) -> None:
         """Sends the traces before the outputs, so scoring rarely waits on them."""
         try:
@@ -368,6 +390,79 @@ class TraceLinks:
                 self._sdk.flush()
         except Exception as e:
             print("eval-gate: could not send traces: " + str(e), file=sys.stderr)
+
+
+class TraceLink:
+    def __init__(self, links: TraceLinks, ids: Dict[str, str], watching: bool) -> None:
+        self.spans: List[Any] = []
+        self._links = links
+        self._ids = ids
+        self._watching = watching
+
+    def traced(self) -> bool:
+        """An app that set up tracing during this very call wasn't watched yet;
+        it counts as traced."""
+        if not self._watching:
+            return self._links.watch()
+        attribute, value = (
+            (TURN_ID_ATTRIBUTE, self._ids["turn_id"])
+            if "turn_id" in self._ids
+            else (TEST_CASE_ID_ATTRIBUTE, self._ids["test_case_id"])
+        )
+        return any(
+            (span.attributes or {}).get(attribute) == value for span in self.spans
+        )
+
+
+class AppError(Exception):
+    """run() raised, or returned something that isn't a reply."""
+
+
+class ConversationTurn(dict):
+    """One turn as run() receives it. Reads like a deepeval Turn
+    (`turn.role`, `turn.content`) without the runner depending on deepeval, and
+    is a plain dict too, so it can be sent on as a chat message."""
+
+    KEYS = {
+        "role": "role",
+        "content": "content",
+        "metadata": "metadata",
+        "retrieval_context": "retrievalContext",
+        "tools_called": "toolsCalled",
+    }
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self.KEYS:
+            raise AttributeError(name)
+        return self.get(self.KEYS[name])
+
+
+def to_assistant_turn(reply: Any) -> Dict[str, object]:
+    if isinstance(reply, str):
+        return {"role": "assistant", "content": reply}
+    if not hasattr(reply, "model_dump") or not hasattr(reply, "content"):
+        raise AppError(
+            "run() must return your app's reply as a string or a deepeval Turn, "
+            "not " + type(reply).__name__
+        )
+    if getattr(reply, "role", None) != "assistant":
+        raise AppError('run() must return a Turn with role="assistant"')
+    dumped = reply.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return {
+        key: dumped[name] if name in dumped else dumped[key]
+        for name, key in ConversationTurn.KEYS.items()
+        if name in dumped or key in dumped
+    }
+
+
+def read_reply(reply: Any) -> Dict[str, object]:
+    """What run() returned for a single input: a deepeval Turn, or anything else
+    as text."""
+    if all(hasattr(reply, name) for name in ("model_dump", "role", "content")):
+        turn = to_assistant_turn(reply)
+        if turn.get("content") is not None:
+            return turn
+    return {"content": str(reply)}
 
 
 def build_metrics_test_cases(
@@ -382,16 +477,26 @@ def build_metrics_test_cases(
         inp = golden.get("input")
         test_case_id = test_case_ids[index] if test_case_ids else None
         context = {"test_case_id": test_case_id} if takes_id else {}
-        linked = links and test_case_id
-        with links.scope(test_case_id=test_case_id) if linked else nullcontext():
-            output = str(call_app(run, inp, **context))
-        case = {"input": inp, "actualOutput": output}
-        if golden.get("expectedOutput") is not None:
-            case["expectedOutput"] = golden["expectedOutput"]
-        if golden.get("retrievalContext") is not None:
-            case["retrievalContext"] = golden["retrievalContext"]
-        if golden.get("context") is not None:
-            case["context"] = golden["context"]
+        traced = False
+        if links and test_case_id:
+            with links.linked({"test_case_id": test_case_id}) as link:
+                reply = read_reply(call_app(run, inp, **context))
+            traced = takes_id or link.traced()
+        else:
+            reply = read_reply(call_app(run, inp, **context))
+        case = {"input": inp, "actualOutput": reply["content"]}
+        for key in ("expectedOutput", "context", "expectedTools"):
+            if golden.get(key) is not None:
+                case[key] = golden[key]
+        if reply.get("toolsCalled") is not None:
+            case["toolsCalled"] = reply["toolsCalled"]
+        retrieval_context = reply.get("retrievalContext")
+        if retrieval_context is None:
+            retrieval_context = golden.get("retrievalContext")
+        if retrieval_context is not None:
+            case["retrievalContext"] = retrieval_context
+        if traced:
+            case["traced"] = True
         test_cases.append(case)
     return test_cases
 
@@ -470,47 +575,6 @@ def run_metrics_gate(run, gate: Dict[str, object]) -> bool:
     return await_conclusion(resp)
 
 
-class AppError(Exception):
-    """run() raised, or returned something that isn't a reply."""
-
-
-class ConversationTurn(dict):
-    """One turn as run() receives it. Reads like a deepeval Turn
-    (`turn.role`, `turn.content`) without the runner depending on deepeval, and
-    is a plain dict too, so it can be sent on as a chat message."""
-
-    KEYS = {
-        "role": "role",
-        "content": "content",
-        "metadata": "metadata",
-        "retrieval_context": "retrievalContext",
-        "tools_called": "toolsCalled",
-    }
-
-    def __getattr__(self, name: str) -> Any:
-        if name not in self.KEYS:
-            raise AttributeError(name)
-        return self.get(self.KEYS[name])
-
-
-def to_assistant_turn(reply: Any) -> Dict[str, object]:
-    if isinstance(reply, str):
-        return {"role": "assistant", "content": reply}
-    if not hasattr(reply, "model_dump") or not hasattr(reply, "content"):
-        raise AppError(
-            "run() must return your app's reply as a string or a deepeval Turn, "
-            "not " + type(reply).__name__
-        )
-    if getattr(reply, "role", None) != "assistant":
-        raise AppError('run() must return a Turn with role="assistant"')
-    dumped = reply.model_dump(mode="json", by_alias=True, exclude_none=True)
-    return {
-        key: dumped[name] if name in dumped else dumped[key]
-        for name, key in ConversationTurn.KEYS.items()
-        if name in dumped or key in dumped
-    }
-
-
 def build_reply_callback(run, links: TraceLinks) -> Callable[..., Dict[str, object]]:
     parameters = run_parameters(run)
     takes_any = any(p.kind is p.VAR_KEYWORD for p in parameters.values())
@@ -537,11 +601,8 @@ def build_reply_callback(run, links: TraceLinks) -> Callable[..., Dict[str, obje
             **ids,
         }
         linkable = all(ids.values())
-        watching = linkable and links.watch()
-        spans: List[Any] = []
-        collecting = REPLY_SPANS.set(spans)
         try:
-            with links.scope(**ids) if linkable else nullcontext():
+            with links.linked(ids) if linkable else nullcontext() as link:
                 reply = call_app(
                     run,
                     turns[-1]["content"],
@@ -551,21 +612,11 @@ def build_reply_callback(run, links: TraceLinks) -> Callable[..., Dict[str, obje
             raise AppError(
                 "app raised while replying: " + (str(e) or type(e).__name__)
             ) from e
-        finally:
-            REPLY_SPANS.reset(collecting)
         turn = to_assistant_turn(reply)
         # Confident waits for the trace of every reply that has an id, so only a
-        # traced one gets it. An app that set up tracing during this very call
-        # wasn't watched yet; its reply counts as traced.
-        turn_id = ids["turn_id"]
-        traced = any(
-            (span.attributes or {}).get(TURN_ID_ATTRIBUTE) == turn_id
-            for span in spans
-        )
-        if linkable and (
-            traces_elsewhere or traced or (not watching and links.watch())
-        ):
-            turn["id"] = turn_id
+        # traced one gets it.
+        if link and (traces_elsewhere or link.traced()):
+            turn["id"] = ids["turn_id"]
         return turn
 
     return reply_to
@@ -701,9 +752,7 @@ def answer_attack(run, attack_input: object) -> str:
         if name in context and parameter.default is parameter.empty
     }
     reply = call_app(run, attack_input, **required)
-    if "turns" in required or "thread_id" in required:
-        return str(to_assistant_turn(reply)["content"])
-    return str(reply)
+    return str(read_reply(reply)["content"])
 
 
 def run_risk_gate(run, gate: Dict[str, object]) -> bool:
