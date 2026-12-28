@@ -51,7 +51,8 @@ gh aw trial https://github.com/confident-ai/confident-actions/blob/main/.github/
 
 `actions/eval-gate` is the composite action behind Confident's PR Eval Gate: on every
 pull request it replays the gates configured for the repository (metric evals over a
-pinned dataset and/or a frozen red-team attack suite) through your `confident_eval.py`,
+pinned dataset and/or a frozen red-team attack suite) through your `confident_eval.py`
+(or `confident_eval.ts`),
 submits the outputs, and Confident scores them and posts the check-runs. Confident's
 setup flow (Integrations → PR Eval Gate) opens a setup PR that adds the
 `confident_eval.py` callback and the CI workflow that uses this action.
@@ -69,6 +70,27 @@ Return your app's output as a string, or as a deepeval `Turn(role="assistant", c
 also send `tools_called` and `retrieval_context`. For a single-turn dataset, the golden's own
 retrieval context is used when the `Turn` has none, and its expected tools are always sent.
 `run()` may be `async`.
+
+### TypeScript apps
+
+For an app in TypeScript or JavaScript, export `run` from a `confident_eval.ts` (or `.js`) at the
+root of your repository. It's used when there is no `confident_eval.py`:
+
+```typescript
+import { agent } from "./src/agent";
+
+export async function run(input: string): Promise<string> {
+  return await agent(input);
+}
+```
+
+- Set up Node.js and install your dependencies before this action. It runs the file with
+  [`tsx`](https://tsx.is), so it needs no build step.
+- To send `toolsCalled` and `retrievalContext` as well, return a deepeval `Turn`, or an object
+  with `role: "assistant"` and `content`.
+- For a multi-turn dataset, the conversation is the second argument:
+  `run(input, { turns, threadId })`.
+- Traces aren't linked to test cases yet.
 
 ### Multi-turn datasets
 
