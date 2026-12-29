@@ -28,6 +28,9 @@ function takesConversation(run) {
   const start = source.indexOf("(");
   const arrow = source.indexOf("=>");
   if (start === -1 || (arrow !== -1 && arrow < start)) return false;
+  // One that passes on whatever it's given, such as what deepeval's observe()
+  // returns, so nothing says that the app can't take it.
+  if (source.slice(start + 1).trimStart().startsWith("...")) return true;
   let depth = 0;
   for (const character of source.slice(start)) {
     if ("([{".includes(character)) depth++;
@@ -43,6 +46,14 @@ const isTurn = (reply) =>
   "role" in reply &&
   "content" in reply;
 
+/** An entry can be an object that names its source, as deepeval writes it. */
+function readContext(entry) {
+  if (typeof entry !== "object" || entry === null) return String(entry);
+  const { source, context } = entry;
+  if (typeof context !== "string") return JSON.stringify(entry);
+  return typeof source === "string" ? `${source}: ${context}` : context;
+}
+
 function readReply(reply, isConversation) {
   if (typeof reply === "string") return { content: reply };
   if (isTurn(reply)) {
@@ -51,8 +62,7 @@ function readReply(reply, isConversation) {
       role,
       content,
       metadata,
-      // An entry can be an object that names its source.
-      retrievalContext: retrievalContext?.map(String),
+      retrievalContext: retrievalContext?.map(readContext),
       toolsCalled,
     };
   }
