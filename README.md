@@ -63,6 +63,66 @@ neutral verdict (for example, no baseline on the default branch yet) doesn't fai
 no verdict arrives within `CONFIDENT_GATE_MAX_WAIT_MINUTES` (default `30`, read from the
 step's or job's `env:`), the step fails rather than let an unscored change through.
 
+### What `run()` returns
+
+Return your app's output as a string, or as a deepeval `Turn(role="assistant", content=...)` to
+also send `tools_called` and `retrieval_context`. For a single-turn dataset, the golden's own
+retrieval context is used when the `Turn` has none, and its expected tools are always sent.
+`run()` may be `async`.
+
+### Multi-turn datasets
+
+When the repository's dataset is multi-turn, the action simulates a conversation for every
+golden. Confident plays the user, with your project's simulation model, and your `run()`
+replies as your app:
+
+```python
+def run(input, turns, thread_id):
+    return my_app.chat(message=input, session_id=thread_id)
+```
+
+- `input` is the simulated user's latest message.
+- `turns` is the conversation so far, including that message. Each turn has a `role` and
+  `content`.
+- `thread_id` identifies the conversation, for apps that keep their own history.
+
+Declare at least one of `turns` and `thread_id`, or your app can't follow the conversation.
+This is deepeval's `model_callback`, so you can reuse one. Your app needs a Python-callable
+`run()`; deepeval itself is optional.
+
+Up to 5 conversations run at once. Set `CONFIDENT_GATE_MAX_CONCURRENT_CONVERSATIONS` in the
+step's or job's `env:` to change that, or to `1` if your app can't take parallel calls. If
+`run()` raises, the whole check fails. The conversations update live in the test run on
+Confident AI while CI simulates them.
+
+### Traces
+
+If your app sends traces with `confident-trace`, the action links each one to the test case it
+came from, or to the exact reply in a multi-turn conversation. You can then open the trace from
+the test run. There is nothing to configure when `run()` calls your app in the same process: the
+action already passes your `CONFIDENT_API_KEY` to it.
+
+Metrics that need `tools_called` or `retrieval_context` read them from the trace when `run()`
+didn't return them. The check waits for those traces, up to about 5 minutes if one never arrives.
+
+- **Your app runs somewhere else.** Add `test_case_id` and `turn_id` to `run()`, send them along
+  with the request, and set them where the app is traced. For a single-turn dataset,
+  add only `test_case_id`.
+
+  ```python
+  def run(input, turns, thread_id, test_case_id, turn_id):
+      return call_my_service(input, thread_id, test_case_id, turn_id)
+
+  # In your service
+  with confident_trace.trace_context(test_case_id=test_case_id, turn_id=turn_id):
+      ...
+  ```
+
+- **You don't use Confident's default trace endpoint**, for example because you self-host. Set
+  `CONFIDENT_OTEL_ENDPOINT` in the step's or job's `env:`.
+
+Traces from the risk gate aren't linked.
+
 ### Code scan (optional)
 
 When the risk gate regresses and the action's step `env:` carries a `CONFIDENT_SCAN_API_KEY`
