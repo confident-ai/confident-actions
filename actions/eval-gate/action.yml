@@ -1,5 +1,5 @@
 name: "Confident PR Eval Gate"
-description: "Runs the Confident gates configured for this repository (metric evals over a pinned dataset, and/or a frozen adversarial attack suite), submits the outputs to Confident, which scores them and posts the PR check-runs. For a repository connected without the GitHub App, the step instead waits for the verdict and fails when the gate fails. Set up your app's runtime (Python + dependencies) in earlier steps; this action runs the pinned runner against it."
+description: "Runs the Confident gates configured for this repository (metric evals over a pinned dataset, and/or a frozen adversarial attack suite), submits the outputs to Confident, which scores them and posts the PR check-runs. For a repository connected without the GitHub App, the step instead waits for the verdict and fails when the gate fails. Set up your app's runtime (Python or Node.js, and its dependencies) in earlier steps; this action runs the pinned runner against it."
 
 inputs:
   base_url:
@@ -25,7 +25,10 @@ runs:
     # environment. The runner itself is stdlib-only.
     - name: Run Confident PR Eval Gate
       shell: bash
-      run: python "${{ github.action_path }}/runner.py"
+      # A TypeScript app's workflow only sets up Node.js, but every hosted runner
+      # has a Python.
+      run: |
+        "$(command -v python || command -v python3)" "${{ github.action_path }}/runner.py"
       env:
         CONFIDENT_BASE_URL: ${{ inputs.base_url }}
         CONFIDENT_API_KEY: ${{ inputs.confident_api_key }}
@@ -44,7 +47,8 @@ runs:
       if: ${{ !cancelled() }}
       continue-on-error: true
       shell: bash
-      run: python "${{ github.action_path }}/scan.py"
+      run: |
+        "$(command -v python || command -v python3)" "${{ github.action_path }}/scan.py"
       env:
         CONFIDENT_BASE_URL: ${{ inputs.base_url }}
         CONFIDENT_API_KEY: ${{ inputs.confident_api_key }}

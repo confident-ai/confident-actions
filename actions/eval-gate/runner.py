@@ -2,6 +2,10 @@ import asyncio
 import inspect
 import json
 import os
+import secrets
+import shutil
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -9,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from enum import Enum
@@ -584,8 +588,9 @@ def build_reply_callback(run, links: TraceLinks) -> Callable[..., Dict[str, obje
     if not accepted:
         raise AppError(
             "run() only takes an input, but this repository's dataset is "
-            "multi-turn. Change it to run(input, turns, thread_id) so your app "
-            "can follow the conversation"
+            "multi-turn. Change it to run(input, turns, thread_id), or in "
+            "TypeScript run(input, { turns, threadId }), so your app can follow "
+            "the conversation"
         )
     # Named explicitly, these mean the app passes them on to where it is traced.
     # **kwargs doesn't mean that, so it isn't sent them.
@@ -789,6 +794,139 @@ def run_risk_gate(run, gate: Dict[str, object]) -> bool:
     return await_conclusion(resp)
 
 
+TYPESCRIPT_ENTRYPOINTS = [
+    "confident_eval." + extension
+    for extension in ("ts", "mts", "cts", "js", "mjs", "cjs")
+]
+
+
+class TypeScriptReply:
+    """What a TypeScript run() returned as a Turn, with the parts of deepeval's
+    Python one that are read here."""
+
+    def __init__(self, fields: Dict[str, Any]) -> None:
+        self._fields = fields
+        self.role = fields.get("role")
+        self.content = fields.get("content")
+
+    def model_dump(self, **_: object) -> Dict[str, Any]:
+        return {k: v for k, v in self._fields.items() if v is not None}
+
+    def __str__(self) -> str:
+        return str(self.content)
+
+
+class TypeScriptApp:
+    """The app in confident_eval.ts, in a Node.js process of its own that lives
+    as long as this one. run-typescript.mjs is the other end."""
+
+    def __init__(self, entrypoint: str) -> None:
+        npx = shutil.which("npx")
+        if npx is None:
+            raise RuntimeError(
+                "Node.js isn't installed. Add actions/setup-node before this step, "
+                "or on GitLab, use an image that has it"
+            )
+        self._lock = threading.Lock()
+        self._pending: Dict[int, "Future[Dict[str, Any]]"] = {}
+        self._last_id = 0
+        self._stopped = False
+        token = secrets.token_hex(16)
+        script = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "run-typescript.mjs"
+        )
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            # tsx, as Node.js alone can't follow an import such as "./agent".
+            self._process = subprocess.Popen(
+                [npx, "--yes", "tsx@4", script, os.path.abspath(entrypoint)],
+                stdin=subprocess.DEVNULL,
+                env={
+                    **os.environ,
+                    "CONFIDENT_RUN_PORT": str(server.getsockname()[1]),
+                    "CONFIDENT_RUN_TOKEN": token,
+                },
+            )
+            self._connection = self._accept(server)
+        self._incoming = self._connection.makefile("r", encoding="utf-8")
+        started = json.loads(self._incoming.readline() or "{}")
+        if started.get("token") != token:
+            raise RuntimeError("it stopped while it was loading; see the log above")
+        if started.get("error"):
+            raise RuntimeError(str(started["error"]))
+        self.takes_conversation = started.get("takesConversation") is True
+        threading.Thread(target=self._read_replies, daemon=True).start()
+
+    def _accept(self, server: socket.socket) -> socket.socket:
+        server.settimeout(1)
+        while True:
+            try:
+                connection, _ = server.accept()
+                connection.settimeout(None)
+                return connection
+            except socket.timeout:
+                if self._process.poll() is not None:
+                    raise RuntimeError("Node.js could not start it; see the log above")
+
+    def _read_replies(self) -> None:
+        try:
+            for line in self._incoming:
+                message = json.loads(line)
+                with self._lock:
+                    waiting = self._pending.pop(message["id"], None)
+                if waiting:
+                    waiting.set_result(message)
+        except (OSError, ValueError):
+            pass
+        with self._lock:
+            self._stopped = True
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for waiting in pending:
+            waiting.set_result({"error": self.STOPPED})
+
+    STOPPED = "your app's Node.js process stopped; see the log above"
+
+    def call(self, input: object, **conversation: object) -> Any:
+        waiting: "Future[Dict[str, Any]]" = Future()
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError(self.STOPPED)
+            self._last_id += 1
+            self._pending[self._last_id] = waiting
+            request = {"id": self._last_id, "input": input, **conversation}
+            try:
+                self._connection.sendall((json.dumps(request) + "\n").encode())
+            except OSError:
+                self._pending.pop(self._last_id, None)
+                raise RuntimeError(self.STOPPED)
+        message = waiting.result()
+        if "error" in message:
+            raise RuntimeError(str(message["error"]))
+        reply = message["reply"]
+        return TypeScriptReply(reply) if "role" in reply else reply["content"]
+
+
+def load_run() -> Callable[..., Any]:
+    """run() from confident_eval.py, or from confident_eval.ts when there's no
+    Python one. A TypeScript run() has the parameters of the matching Python one."""
+    entrypoint = next(filter(os.path.isfile, TYPESCRIPT_ENTRYPOINTS), None)
+    if entrypoint is None or os.path.exists("confident_eval.py"):
+        from confident_eval import run
+
+        return run
+    app = TypeScriptApp(entrypoint)
+
+    def run_single(input):
+        return app.call(input)
+
+    def run_in_conversation(input, turns=None, thread_id=None):
+        if turns is None:
+            return app.call(input)
+        return app.call(input, turns=turns, threadId=thread_id)
+
+    return run_in_conversation if app.takes_conversation else run_single
+
+
 def legacy_report_crash(error: str) -> None:
     report_gate_crash(None, error)
     sys.exit(1)
@@ -799,7 +937,7 @@ def legacy_main() -> None:
     YAML-pinned dataset, run every golden, submit. Used when the backend has no
     /v1/eval-gate/config endpoint (older or lagging on-prem deployments)."""
     try:
-        from confident_eval import run
+        run = load_run()
     except Exception as e:
         legacy_report_crash("could not import confident_eval.run: " + str(e))
         return
@@ -868,7 +1006,7 @@ def main() -> None:
         return
 
     try:
-        from confident_eval import run
+        run = load_run()
     except Exception as e:
         error = "could not import confident_eval.run: " + str(e)
         print("eval-gate: app failure: " + error, file=sys.stderr)
